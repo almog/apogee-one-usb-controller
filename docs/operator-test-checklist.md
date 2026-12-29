@@ -111,6 +111,14 @@ Expected results:
 - The window shows `ONE`.
 - Refresh works.
 - Output mute and sliders remain responsive.
+- With the ONE selected in macOS, compare Output with Control Center before and
+  after opening OneMaestro. Opening and closing the app preserves the level.
+- At a comfortable listening level, drag Output down slowly and quickly while
+  playing audio. Playback gets quieter without pauses. The Mac volume keys and
+  the app follow each other to within the driver's rounding.
+- With playback stopped and headphones removed, check that 0% and 100% match
+  the system slider and restore the previous level before resuming playback.
+- Check Diagnostics with Refresh. The USB and macOS dB readings can differ.
 - Input source and gain controls update the device.
 - Monitor volume slider and presets update direct monitoring.
 - Diagnostics disclosure shows USB IDs, Core Audio UID, UAC entity IDs, and

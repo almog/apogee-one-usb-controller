@@ -3,9 +3,9 @@
 A small macOS utility for controlling the original Apogee ONE USB interface on
 modern macOS, without relying on the legacy Apogee Maestro app.
 
-The app keeps Core Audio in charge of audio streaming and talks to the device
-only for Maestro-style hardware controls: output level/mute, input source,
-input gain, and direct monitoring volume.
+The app uses Core Audio for Mac playback volume. It talks directly to the ONE
+for hardware controls including mute, input source, input gain, and direct
+monitoring volume.
 
 ![OneMaestro main window](docs/assets/onemaestro-main.png)
 
@@ -90,6 +90,20 @@ in effect.
 
 `.build/one-control self-test` writes current values back to the same controls,
 then verifies readback. It takes no arguments and rejects `--dry-run`.
+
+## Output level
+
+Output uses the ONE's native macOS volume scale from 0% to 100%. When the ONE
+is the default output, the slider follows the Mac volume keys. The driver may
+round to the nearest supported level. The slider leaves the separate USB
+hardware level alone, so the two dB readings in Diagnostics can differ.
+
+During streaming, OneMaestro tracks playback volume through Core Audio and
+pauses periodic USB queries. Use Refresh to check other hardware settings.
+If the ONE is visible only over USB, Output controls hardware gain in dB.
+
+In the CLI, `output --macos-volume-db` sets Core Audio volume and
+`output --volume-db` sets the ONE's hardware gain.
 
 ## Monitoring
 

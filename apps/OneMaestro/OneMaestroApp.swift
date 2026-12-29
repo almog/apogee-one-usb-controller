@@ -26,6 +26,7 @@ struct DeviceStatus: Decodable {
 
 struct CoreAudioStatus: Decodable {
     let visible: Bool
+    let deviceId: AudioDeviceID?
     let name: String?
     let manufacturer: String?
     let uid: String?
@@ -33,37 +34,12 @@ struct CoreAudioStatus: Decodable {
     let inputChannels: Int?
     let outputChannels: Int?
     let defaultRoles: DefaultRoles?
-    let controls: [CoreAudioControl]?
 }
 
 struct DefaultRoles: Decodable {
     let input: Bool
     let output: Bool
     let systemOutput: Bool
-}
-
-struct CoreAudioControl: Decodable, Identifiable {
-    let id: Int
-    let classFourCC: String
-    let className: String
-    let scopeFourCC: String
-    let scopeName: String
-    let element: Int
-    let name: String?
-    let values: CoreAudioControlValues
-}
-
-struct CoreAudioControlValues: Decodable {
-    let scalar: Double?
-    let decibels: Double?
-    let decibelRange: CoreAudioDecibelRange?
-    let boolean: Bool?
-    let currentItem: Int?
-}
-
-struct CoreAudioDecibelRange: Decodable {
-    let minimum: Double
-    let maximum: Double
 }
 
 struct UACStatus: Decodable {
@@ -201,8 +177,87 @@ enum OneControlRunner {
 }
 
 @MainActor
+protocol PlaybackVolume: AnyObject {
+    var scalar: Double? { get }
+    var decibels: Double? { get }
+    var isRunning: Bool { get }
+    var onChange: (() -> Void)? { get set }
+    func setScalar(_ value: Double) -> OSStatus
+}
+
+// Address the ONE explicitly, even when another device is the default output.
+@MainActor
+final class MacPlaybackVolume: PlaybackVolume {
+    private let device: AudioDeviceID
+    private var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                                                     mScope: kAudioDevicePropertyScopeOutput,
+                                                     mElement: kAudioObjectPropertyElementMain)
+    private var listener: AudioObjectPropertyListenerBlock?
+    var onChange: (() -> Void)?
+
+    init?(device: AudioDeviceID, uid: String?) {
+        self.device = device
+        var writable: DarwinBoolean = false
+        guard device != kAudioObjectUnknown,
+              AudioObjectIsPropertySettable(device, &address, &writable) == noErr,
+              writable.boolValue else { return nil }
+        if let uid {
+            var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceUID,
+                                                      mScope: kAudioObjectPropertyScopeGlobal,
+                                                      mElement: kAudioObjectPropertyElementMain)
+            var value: Unmanaged<CFString>?
+            var size = UInt32(MemoryLayout.size(ofValue: value))
+            guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &value) == noErr,
+                  let value, value.takeRetainedValue() as String == uid else { return nil }
+        }
+
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            Task { @MainActor in self?.onChange?() }
+        }
+        if AudioObjectAddPropertyListenerBlock(device, &address, .main, block) == noErr {
+            listener = block
+        }
+    }
+
+    deinit {
+        if let listener {
+            AudioObjectRemovePropertyListenerBlock(device, &address, .main, listener)
+        }
+    }
+
+    var isRunning: Bool {
+        var property = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                                                  mScope: kAudioObjectPropertyScopeGlobal,
+                                                  mElement: kAudioObjectPropertyElementMain)
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout.size(ofValue: running))
+        return AudioObjectGetPropertyData(device, &property, 0, nil, &size, &running) == noErr && running != 0
+    }
+
+    var scalar: Double? { read(kAudioDevicePropertyVolumeScalar) }
+    var decibels: Double? { read(kAudioDevicePropertyVolumeDecibels) }
+
+    private func read(_ selector: AudioObjectPropertySelector) -> Double? {
+        var property = address
+        property.mSelector = selector
+        var value: Float32 = 0
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        guard AudioObjectGetPropertyData(device, &property, 0, nil, &size, &value) == noErr,
+              size == MemoryLayout<Float32>.size, value.isFinite else { return nil }
+        return Double(value)
+    }
+
+    func setScalar(_ value: Double) -> OSStatus {
+        var scalar = Float32(value)
+        return AudioObjectSetPropertyData(device, &address, 0, nil,
+                                          UInt32(MemoryLayout<Float32>.size), &scalar)
+    }
+}
+
+@MainActor
 final class DeviceModel: ObservableObject {
     @Published private(set) var status: DeviceStatus?
+    @Published private(set) var outputScalar: Double?
     @Published private(set) var outputVolumeDb: Double = -20
     @Published private(set) var outputMuted = false
     @Published private(set) var inputSource = "ext-48v-mic"
@@ -220,21 +275,25 @@ final class DeviceModel: ObservableObject {
     private var statusRevision = 0
     private var pendingLevels: [Level: [String]] = [:]
     private var activeLevels: Set<Level> = []
-    private var observedCoreAudioOutputControlID: AudioObjectID?
-    private var coreAudioOutputVolumeListener: AudioObjectPropertyListenerBlock?
+    private let makePlayback: (AudioDeviceID, String?) -> PlaybackVolume?
+    private var playback: PlaybackVolume?
+    private var editingPlayback = false
+    private var pendingScalar: Double?
+    private var scalarTask: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard,
+         makePlayback: @escaping @MainActor (AudioDeviceID, String?) -> PlaybackVolume? = {
+             MacPlaybackVolume(device: $0, uid: $1)
+         },
          run: @escaping @MainActor ([String]) async throws -> String = OneControlRunner.run) {
         self.defaults = defaults
+        self.makePlayback = makePlayback
         self.run = run
         loadPersistedState()
     }
 
     var outputRange: ClosedRange<Double> {
-        if let range = coreAudioOutputControl?.values.decibelRange {
-            return range.minimum...range.maximum
-        }
-        return range(from: status?.uac.mainOutput.volume, fallback: -64...0)
+        range(from: status?.uac.mainOutput.volume, fallback: -64...0)
     }
 
     var inputGainRange: ClosedRange<Double> {
@@ -248,16 +307,6 @@ final class DeviceModel: ObservableObject {
         return values[0]...values[1]
     }
 
-    var coreAudioOutputControl: CoreAudioControl? {
-        status?.coreAudio.controls?.first {
-            $0.className == "volume" && $0.scopeName == "output"
-        }
-    }
-
-    var usesCoreAudioOutputVolume: Bool {
-        coreAudioOutputControl?.values.decibels != nil
-    }
-
     func refresh() async {
         guard !busy else { return }
         beginBusy()
@@ -267,20 +316,56 @@ final class DeviceModel: ObservableObject {
 
     func pollStatus() async {
         while !Task.isCancelled {
-            if !busy {
-                await reloadStatus()
-            }
+            await pollOnce()
             try? await Task.sleep(for: .seconds(2))
         }
+    }
+
+    func pollOnce() async {
+        guard !busy, !editingPlayback, scalarTask == nil else { return }
+        // Opening the USB helper can interrupt an active stream. The native
+        // volume listener and this readback both work without opening USB.
+        if playback?.isRunning == true {
+            readPlaybackVolume()
+            return
+        }
+        await reloadStatus()
     }
 
     // Only UI binding setters and explicit buttons initiate writes. Device reads update
     // the published values directly, even when SwiftUI renders the changes later.
     func setOutputVolume(_ value: Double) {
-        guard value.isFinite, outputRange.contains(value) else { return }
+        guard status?.coreAudio.visible == false, outputRange.contains(value) else { return }
         outputVolumeDb = value
-        let option = usesCoreAudioOutputVolume ? "--macos-volume-db" : "--volume-db"
-        scheduleLevel(.output, command: ["output", option, dbArgument(value)])
+        scheduleLevel(.output, command: ["output", "--volume-db", dbArgument(value)])
+    }
+
+    func editPlaybackVolume(_ editing: Bool) {
+        editingPlayback = editing
+        if !editing { readPlaybackVolume() }
+    }
+
+    func setPlaybackVolume(_ value: Double) {
+        guard let playback, outputScalar != nil, (0...1).contains(value) else { return }
+        outputScalar = value
+        pendingScalar = value
+        guard scalarTask == nil else { return }
+        // Keep the latest drag position and issue at most one write per frame.
+        scalarTask = Task { @MainActor in
+            while !Task.isCancelled, let target = self.pendingScalar {
+                self.pendingScalar = nil
+                let result = playback.setScalar(target)
+                if result != noErr {
+                    self.message = "Could not change macOS volume (\(result))"
+                    self.editingPlayback = false
+                    break
+                }
+                try? await Task.sleep(for: .milliseconds(16))
+            }
+            guard !Task.isCancelled else { return }
+            self.scalarTask = nil
+            self.readPlaybackVolume()
+        }
     }
 
     func setOutputMuted(_ muted: Bool) {
@@ -368,11 +453,10 @@ final class DeviceModel: ObservableObject {
             let output = try await run(["status", "--json"])
             guard revision == statusRevision else { return }
             let decoded = try JSONDecoder().decode(StatusEnvelope.self, from: Data(output.utf8))
+            updatePlaybackDevice(decoded.device.coreAudio)
             status = decoded.device
-            if !levelsInFlight.contains(.output) {
-                outputVolumeDb = coreAudioOutputControl?.values.decibels ??
-                    decoded.device.uac.mainOutput.volume.currentDb ??
-                    outputVolumeDb
+            if !decoded.device.coreAudio.visible, !levelsInFlight.contains(.output) {
+                outputVolumeDb = decoded.device.uac.mainOutput.volume.currentDb ?? outputVolumeDb
             }
             outputMuted = decoded.device.uac.mainOutput.mute ?? outputMuted
             inputSource = decoded.device.uac.input.currentSource?.cliName ?? inputSource
@@ -380,11 +464,12 @@ final class DeviceModel: ObservableObject {
                 inputGainDb = decoded.device.uac.input.currentGain?.currentDb ?? inputGainDb
             }
             lastSeenUID = decoded.device.coreAudio.uid ?? lastSeenUID
-            updateCoreAudioOutputVolumeObserver()
             persistEditableState()
-            message = "Ready"
+            message = decoded.device.coreAudio.visible && outputScalar == nil
+                ? "macOS output volume unavailable" : "Ready"
         } catch {
             guard revision == statusRevision else { return }
+            updatePlaybackDevice(nil)
             status = nil
             message = error.localizedDescription
         }
@@ -411,75 +496,35 @@ final class DeviceModel: ObservableObject {
         String(format: "%.0f", value)
     }
 
-    private func updateCoreAudioOutputVolumeObserver() {
-        guard let controlID = coreAudioOutputControl.map({ AudioObjectID($0.id) }),
-              observedCoreAudioOutputControlID != controlID else {
+    private func updatePlaybackDevice(_ info: CoreAudioStatus?) {
+        if playback != nil, info?.visible == true,
+           status?.coreAudio.deviceId == info?.deviceId, status?.coreAudio.uid == info?.uid {
+            readPlaybackVolume()
             return
         }
 
-        if let observed = observedCoreAudioOutputControlID,
-           let listener = coreAudioOutputVolumeListener {
-            var oldDbAddress = AudioObjectPropertyAddress(mSelector: kAudioLevelControlPropertyDecibelValue,
-                                                          mScope: kAudioObjectPropertyScopeGlobal,
-                                                          mElement: kAudioObjectPropertyElementMain)
-            var oldScalarAddress = AudioObjectPropertyAddress(mSelector: kAudioLevelControlPropertyScalarValue,
-                                                              mScope: kAudioObjectPropertyScopeGlobal,
-                                                              mElement: kAudioObjectPropertyElementMain)
-            AudioObjectRemovePropertyListenerBlock(observed, &oldDbAddress, .main, listener)
-            AudioObjectRemovePropertyListenerBlock(observed, &oldScalarAddress, .main, listener)
-        }
-
-        observedCoreAudioOutputControlID = controlID
-        var dbAddress = AudioObjectPropertyAddress(mSelector: kAudioLevelControlPropertyDecibelValue,
-                                                   mScope: kAudioObjectPropertyScopeGlobal,
-                                                   mElement: kAudioObjectPropertyElementMain)
-        var scalarAddress = AudioObjectPropertyAddress(mSelector: kAudioLevelControlPropertyScalarValue,
-                                                       mScope: kAudioObjectPropertyScopeGlobal,
-                                                       mElement: kAudioObjectPropertyElementMain)
-        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            Task { @MainActor in
-                self?.refreshCoreAudioOutputVolumeFromObserver()
-            }
-        }
-
-        let dbStatus = AudioObjectAddPropertyListenerBlock(controlID, &dbAddress, .main, listener)
-        let scalarStatus = AudioObjectAddPropertyListenerBlock(controlID, &scalarAddress, .main, listener)
-        if dbStatus == noErr || scalarStatus == noErr {
-            coreAudioOutputVolumeListener = listener
-        } else {
-            observedCoreAudioOutputControlID = nil
-            coreAudioOutputVolumeListener = nil
-        }
+        scalarTask?.cancel()
+        scalarTask = nil
+        pendingScalar = nil
+        editingPlayback = false
+        playback?.onChange = nil
+        playback = nil
+        outputScalar = nil
+        guard let info, info.visible, let id = info.deviceId, id != kAudioObjectUnknown else { return }
+        playback = makePlayback(id, info.uid)
+        playback?.onChange = { [weak self] in self?.readPlaybackVolume() }
+        readPlaybackVolume()
     }
 
-    private func refreshCoreAudioOutputVolumeFromObserver() {
-        guard !activeLevels.contains(.output),
-              let controlID = observedCoreAudioOutputControlID,
-              coreAudioOutputControl?.id == Int(controlID),
-              let db = readCoreAudioOutputVolumeDb(controlID: controlID) else {
+    private func readPlaybackVolume() {
+        guard !editingPlayback, scalarTask == nil, let playback else { return }
+        guard let scalar = playback.scalar, (0...1).contains(scalar) else {
+            outputScalar = nil
             return
         }
-        outputVolumeDb = db
-        persistEditableState()
+        if outputScalar != scalar { outputScalar = scalar }
+        if let db = playback.decibels, outputVolumeDb != db { outputVolumeDb = db }
     }
-
-    private func readCoreAudioOutputVolumeDb(controlID: AudioObjectID) -> Double? {
-        var address = AudioObjectPropertyAddress(mSelector: kAudioLevelControlPropertyDecibelValue,
-                                                 mScope: kAudioObjectPropertyScopeGlobal,
-                                                 mElement: kAudioObjectPropertyElementMain)
-        guard AudioObjectHasProperty(controlID, &address) else {
-            return nil
-        }
-
-        var value = Float32(0)
-        var size = UInt32(MemoryLayout<Float32>.size)
-        let status = AudioObjectGetPropertyData(controlID, &address, 0, nil, &size, &value)
-        guard status == noErr, size == UInt32(MemoryLayout<Float32>.size) else {
-            return nil
-        }
-        return Double(value)
-    }
-
     private func jsonCommand(_ command: [String]) -> [String] {
         guard let first = command.first, first != "status", !command.contains("--json") else {
             return command
@@ -575,19 +620,25 @@ struct DeviceControls: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("Output")
             HStack(spacing: 12) {
-                Slider(value: Binding(get: { model.outputVolumeDb }, set: model.setOutputVolume),
-                       in: model.outputRange, step: 1)
-                Text(dbText(model.outputVolumeDb))
-                    .monospacedDigit()
-                    .frame(width: 72, alignment: .trailing)
+                if model.status?.coreAudio.visible == false {
+                    Slider(value: Binding(get: { model.outputVolumeDb }, set: model.setOutputVolume),
+                           in: model.outputRange, step: 1)
+                        .accessibilityLabel("Hardware output")
+                    Text(dbText(model.outputVolumeDb))
+                        .monospacedDigit()
+                        .frame(width: 72, alignment: .trailing)
+                } else {
+                    Slider(value: Binding(get: { model.outputScalar ?? 0 }, set: model.setPlaybackVolume),
+                           in: 0...1, onEditingChanged: model.editPlaybackVolume)
+                        .accessibilityLabel("macOS output")
+                        .disabled(model.outputScalar == nil)
+                    Text(model.outputScalar.map { $0.formatted(.percent.precision(.fractionLength(0))) } ?? "—")
+                        .monospacedDigit()
+                        .frame(width: 72, alignment: .trailing)
+                }
             }
             Toggle("Mute", isOn: Binding(get: { model.outputMuted }, set: model.setOutputMuted))
                 .disabled(model.busy)
-            if let outputComparisonLine {
-                Text(outputComparisonLine)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
         }
     }
 
@@ -711,7 +762,7 @@ struct DeviceControls: View {
             return "unavailable"
         }
         let uacDb = status.uac.mainOutput.volume.currentDb.map { dbText($0) } ?? "unavailable"
-        let coreDb = coreAudioOutputVolume.map { dbText($0) } ?? "unavailable"
+        let coreDb = model.outputScalar == nil ? "unavailable" : dbText(model.outputVolumeDb)
         return "UAC feature \(status.uac.mainOutput.featureUnit) \(uacDb), Core Audio output \(coreDb), headphone feature \(status.uac.headphone.featureUnit)"
     }
 
@@ -752,21 +803,6 @@ struct DeviceControls: View {
         }
         let audible = legacy.audibleEffectConfirmed == true ? "audible" : "not audible"
         return "request 0x\(String(legacy.bRequest ?? 0, radix: 16)), enabled \(legacy.enabled ? "yes" : "no"), \(audible)"
-    }
-
-    private var coreAudioOutputVolume: Double? {
-        model.status?.coreAudio.controls?.first {
-            $0.className == "volume" && $0.scopeName == "output"
-        }?.values.decibels
-    }
-
-    private var outputComparisonLine: String? {
-        guard let uacDb = model.status?.uac.mainOutput.volume.currentDb,
-              let coreDb = coreAudioOutputVolume,
-              abs(uacDb - coreDb) >= 1 else {
-            return nil
-        }
-        return "Hardware output \(dbText(uacDb)); macOS output \(dbText(coreDb))"
     }
 
     private func diagnosticRow(_ label: String, _ value: String) -> some View {
