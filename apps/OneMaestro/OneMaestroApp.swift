@@ -112,6 +112,7 @@ struct MonitorMixStatus: Decodable {
 enum ControlError: LocalizedError {
     case missingTool
     case commandFailed(Int32, String)
+    case hardwareLevel
 
     var errorDescription: String? {
         switch self {
@@ -119,12 +120,50 @@ enum ControlError: LocalizedError {
             return "one-control was not found."
         case let .commandFailed(code, output):
             return "one-control exited \(code): \(output)"
+        case .hardwareLevel:
+            return "Could not set the hardware level. Refresh to check the ONE and selected input."
         }
     }
 }
 
-actor OneControlExecutor {
+enum HardwareLevel: String, Sendable {
+    case output = "outputVolumeDb"
+    case gain = "inputGainDb"
+    case monitor = "monitorVolumeDb"
+}
+
+protocol HardwareControls: Sendable {
+    func run(_ arguments: [String]) async throws -> String
+    func write(_ level: HardwareLevel, db: Double, pin: UInt8?) async throws
+    func finishLevels() async
+}
+
+actor OneControlExecutor: HardwareControls {
+    static let shared = OneControlExecutor()
+    private var session: ONELevelSession?
+
+    func write(_ level: HardwareLevel, db: Double, pin: UInt8?) throws {
+        if session == nil { session = ONELevelSession.open() }
+        guard let session else { throw ControlError.hardwareLevel }
+        let ok: Bool
+        switch level {
+        case .output:
+            ok = session.setOutputDb(db)
+        case .gain:
+            ok = pin.map { session.setGainDb(db, forPin: $0) } ?? false
+        case .monitor:
+            ok = pin.map { session.setMonitorDb(db, forPin: $0) } ?? false
+        }
+        guard ok else { throw ControlError.hardwareLevel }
+    }
+
+    func finishLevels() {
+        session = nil
+    }
+
     func run(_ arguments: [String]) throws -> String {
+        // Never leave a USB session open across a helper call or source switch.
+        finishLevels()
         let toolURL = try controlToolURL()
         let process = Process()
         let outputPipe = Pipe()
@@ -165,14 +204,6 @@ actor OneControlExecutor {
 
     private func controlToolURL() throws -> URL {
         try Self.controlToolURL()
-    }
-}
-
-enum OneControlRunner {
-    private static let executor = OneControlExecutor()
-
-    static func run(_ arguments: [String]) async throws -> String {
-        try await executor.run(arguments)
     }
 }
 
@@ -267,14 +298,13 @@ final class DeviceModel: ObservableObject {
     @Published private(set) var message = ""
     @Published private(set) var lastSeenUID = ""
 
-    private enum Level { case output, gain, monitor }
-
     private let defaults: UserDefaults
-    private let run: @MainActor ([String]) async throws -> String
+    private let controls: HardwareControls
     private var busyCount = 0
     private var statusRevision = 0
-    private var pendingLevels: [Level: [String]] = [:]
-    private var activeLevels: Set<Level> = []
+    private var pendingLevels: [HardwareLevel: Double] = [:]
+    private var activeLevels: Set<HardwareLevel> = []
+    private var editingLevel: HardwareLevel?
     private let makePlayback: (AudioDeviceID, String?) -> PlaybackVolume?
     private var playback: PlaybackVolume?
     private var editingPlayback = false
@@ -285,10 +315,10 @@ final class DeviceModel: ObservableObject {
          makePlayback: @escaping @MainActor (AudioDeviceID, String?) -> PlaybackVolume? = {
              MacPlaybackVolume(device: $0, uid: $1)
          },
-         run: @escaping @MainActor ([String]) async throws -> String = OneControlRunner.run) {
+         controls: HardwareControls = OneControlExecutor.shared) {
         self.defaults = defaults
         self.makePlayback = makePlayback
-        self.run = run
+        self.controls = controls
         loadPersistedState()
     }
 
@@ -300,8 +330,29 @@ final class DeviceModel: ObservableObject {
         range(from: status?.uac.input.currentGain, fallback: 0...63)
     }
 
+    var inputGainStep: Double {
+        step(from: status?.uac.input.currentGain)
+    }
+
+    var outputStep: Double {
+        step(from: status?.uac.mainOutput.volume)
+    }
+
+    var canAdjustInputGain: Bool {
+        guard let input = status?.uac.input, input.currentSource?.cliName == inputSource,
+              let minimum = input.currentGain?.minimumDb,
+              let maximum = input.currentGain?.maximumDb else { return false }
+        return minimum < maximum
+    }
+
+    var canAdjustMonitor: Bool {
+        guard let mix = status?.monitor.directInputMixWrite else { return false }
+        return mix.enabled && !mix.dryRunOnly && status?.uac.input.currentSource?.cliName == inputSource
+    }
+
     var monitorRange: ClosedRange<Double> {
-        guard let values = status?.monitor.directInputMixWrite.volumeDbRange, values.count == 2 else {
+        guard let values = status?.monitor.directInputMixWrite.volumeDbRange,
+              values.count == 2, values[0] < values[1] else {
             return -63...0
         }
         return values[0]...values[1]
@@ -336,8 +387,7 @@ final class DeviceModel: ObservableObject {
     // the published values directly, even when SwiftUI renders the changes later.
     func setOutputVolume(_ value: Double) {
         guard status?.coreAudio.visible == false, outputRange.contains(value) else { return }
-        outputVolumeDb = value
-        scheduleLevel(.output, command: ["output", "--volume-db", dbArgument(value)])
+        scheduleLevel(.output, db: value)
     }
 
     func editPlaybackVolume(_ editing: Bool) {
@@ -380,22 +430,20 @@ final class DeviceModel: ObservableObject {
         guard !busy, source != inputSource else { return }
         inputSource = source
         performUpdate {
-            if await self.runCommand(["input", "--source", source], reload: true) {
+            if await self.runCommand(["input", "--source", source], reload: true), self.canAdjustMonitor {
                 await self.runCommand(["monitor", "--volume-db", self.dbArgument(self.monitorVolumeDb)], reload: false)
             }
         }
     }
 
     func setInputGain(_ value: Double) {
-        guard value.isFinite, inputGainRange.contains(value) else { return }
-        inputGainDb = value
-        scheduleLevel(.gain, command: ["input", "--gain-db", dbArgument(value)])
+        guard canAdjustInputGain, inputGainRange.contains(value) else { return }
+        scheduleLevel(.gain, db: value)
     }
 
     func setMonitorVolume(_ value: Double) {
-        guard value.isFinite, monitorRange.contains(value) else { return }
-        monitorVolumeDb = value
-        scheduleLevel(.monitor, command: ["monitor", "--volume-db", dbArgument(value)])
+        guard canAdjustMonitor, monitorRange.contains(value) else { return }
+        scheduleLevel(.monitor, db: value.rounded())
     }
 
     func dryRunMonitorVolume() {
@@ -405,15 +453,54 @@ final class DeviceModel: ObservableObject {
         }
     }
 
-    private func scheduleLevel(_ level: Level, command: [String]) {
-        // Keep the latest user request separate from values coming back from the device.
-        pendingLevels[level] = command
+    func editHardwareLevel(_ level: HardwareLevel, editing: Bool) {
+        if editing {
+            editingLevel = level
+        } else if editingLevel == level {
+            editingLevel = nil
+        }
+    }
+
+    func endSliderEdits() {
+        editingLevel = nil
+        editPlaybackVolume(false)
+    }
+
+    private func scheduleLevel(_ level: HardwareLevel, db: Double) {
+        let pin = level == .output ? nil : status?.uac.input.currentSource.flatMap { UInt8(exactly: $0.pin) }
+        guard level == .output || pin != nil else { return }
+        let key: ReferenceWritableKeyPath<DeviceModel, Double>
+        switch level {
+        case .output: key = \.outputVolumeDb
+        case .gain: key = \.inputGainDb
+        case .monitor: key = \.monitorVolumeDb
+        }
+        let previous = self[keyPath: key]
+        if editingLevel == level && previous == db { return }
+        self[keyPath: key] = db
+        pendingLevels[level] = db
         guard activeLevels.insert(level).inserted else { return }
         performUpdate {
-            defer { self.activeLevels.remove(level) }
-            while let command = self.pendingLevels.removeValue(forKey: level) {
-                await self.runCommand(command, reload: false)
+            var applied = previous
+            // Keep a single USB connection even if the user pauses mid-drag.
+            // Only the newest requested position needs to reach the hardware.
+            repeat {
+                if let target = self.pendingLevels.removeValue(forKey: level) {
+                    do {
+                        try await self.controls.write(level, db: target, pin: pin)
+                        applied = target
+                        self.defaults.set(target, forKey: level.rawValue)
+                        self.message = "Ready"
+                    } catch {
+                        self.message = error.localizedDescription
+                        if self.pendingLevels[level] == nil { self[keyPath: key] = applied }
+                    }
+                }
                 try? await Task.sleep(for: .milliseconds(40))
+            } while self.editingLevel == level || self.pendingLevels[level] != nil
+            self.activeLevels.remove(level)
+            if self.activeLevels.isEmpty {
+                await self.controls.finishLevels()
             }
         }
     }
@@ -431,7 +518,7 @@ final class DeviceModel: ObservableObject {
     @discardableResult
     private func runCommand(_ command: [String], reload: Bool) async -> Bool {
         do {
-            let output = try await run(jsonCommand(command))
+            let output = try await controls.run(jsonCommand(command))
             let result = try JSONDecoder().decode(CommandEnvelope.self, from: Data(output.utf8))
             message = result.message
             persistEditableState()
@@ -450,7 +537,7 @@ final class DeviceModel: ObservableObject {
         let revision = statusRevision
         let levelsInFlight = activeLevels
         do {
-            let output = try await run(["status", "--json"])
+            let output = try await controls.run(["status", "--json"])
             guard revision == statusRevision else { return }
             let decoded = try JSONDecoder().decode(StatusEnvelope.self, from: Data(output.utf8))
             updatePlaybackDevice(decoded.device.coreAudio)
@@ -486,10 +573,15 @@ final class DeviceModel: ObservableObject {
     }
 
     private func range(from volume: VolumeStatus?, fallback: ClosedRange<Double>) -> ClosedRange<Double> {
-        guard let min = volume?.minimumDb, let max = volume?.maximumDb else {
+        guard let min = volume?.minimumDb, let max = volume?.maximumDb, min < max else {
             return fallback
         }
         return min...max
+    }
+
+    private func step(from volume: VolumeStatus?) -> Double {
+        guard let step = volume?.resolutionDb, step > 0 else { return 1 }
+        return step
     }
 
     private func dbArgument(_ value: Double) -> String {
@@ -525,6 +617,7 @@ final class DeviceModel: ObservableObject {
         if outputScalar != scalar { outputScalar = scalar }
         if let db = playback.decibels, outputVolumeDb != db { outputVolumeDb = db }
     }
+
     private func jsonCommand(_ command: [String]) -> [String] {
         guard let first = command.first, first != "status", !command.contains("--json") else {
             return command
@@ -554,11 +647,12 @@ final class DeviceModel: ObservableObject {
     }
 
     private func persistEditableState() {
-        defaults.set(outputVolumeDb, forKey: "outputVolumeDb")
+        // A different command may finish before the queued level reaches the ONE.
+        if !activeLevels.contains(.output) { defaults.set(outputVolumeDb, forKey: HardwareLevel.output.rawValue) }
         defaults.set(outputMuted, forKey: "outputMuted")
         defaults.set(inputSource, forKey: "inputSource")
-        defaults.set(inputGainDb, forKey: "inputGainDb")
-        defaults.set(monitorVolumeDb, forKey: "monitorVolumeDb")
+        if !activeLevels.contains(.gain) { defaults.set(inputGainDb, forKey: HardwareLevel.gain.rawValue) }
+        if !activeLevels.contains(.monitor) { defaults.set(monitorVolumeDb, forKey: HardwareLevel.monitor.rawValue) }
         defaults.set(lastSeenUID, forKey: "lastSeenUID")
     }
 }
@@ -594,6 +688,7 @@ struct DeviceControls: View {
         }
         .padding(22)
         .frame(minWidth: 620, minHeight: 540)
+        .onDisappear { model.endSliderEdits() }
     }
 
     private var header: some View {
@@ -622,7 +717,8 @@ struct DeviceControls: View {
             HStack(spacing: 12) {
                 if model.status?.coreAudio.visible == false {
                     Slider(value: Binding(get: { model.outputVolumeDb }, set: model.setOutputVolume),
-                           in: model.outputRange, step: 1)
+                           in: model.outputRange, step: model.outputStep,
+                           onEditingChanged: { model.editHardwareLevel(.output, editing: $0) })
                         .accessibilityLabel("Hardware output")
                     Text(dbText(model.outputVolumeDb))
                         .monospacedDigit()
@@ -659,7 +755,10 @@ struct DeviceControls: View {
                 .foregroundStyle(.secondary)
             HStack(spacing: 12) {
                 Slider(value: Binding(get: { model.inputGainDb }, set: model.setInputGain),
-                       in: model.inputGainRange, step: 1)
+                       in: model.inputGainRange, step: model.inputGainStep,
+                       onEditingChanged: { model.editHardwareLevel(.gain, editing: $0) })
+                    .accessibilityLabel("Input gain")
+                    .disabled(!model.canAdjustInputGain)
                 Text(dbText(model.inputGainDb))
                     .monospacedDigit()
                     .frame(width: 72, alignment: .trailing)
@@ -672,8 +771,10 @@ struct DeviceControls: View {
             sectionTitle("Monitor")
             HStack(spacing: 12) {
                 Slider(value: Binding(get: { model.monitorVolumeDb }, set: model.setMonitorVolume),
-                       in: model.monitorRange, step: 1)
-                    .disabled(!(model.status?.monitor.directInputMixWrite.enabled ?? false))
+                       in: model.monitorRange, step: 1,
+                       onEditingChanged: { model.editHardwareLevel(.monitor, editing: $0) })
+                    .accessibilityLabel("Direct monitor volume")
+                    .disabled(!model.canAdjustMonitor)
                 Text(dbText(model.monitorVolumeDb))
                     .monospacedDigit()
                     .frame(width: 72, alignment: .trailing)
@@ -689,7 +790,7 @@ struct DeviceControls: View {
                     Button(preset.label) {
                         model.setMonitorVolume(preset.value)
                     }
-                    .disabled(model.busy || !(model.status?.monitor.directInputMixWrite.enabled ?? false))
+                    .disabled(model.busy || !model.canAdjustMonitor || !model.monitorRange.contains(preset.value))
                 }
             }
         }
@@ -820,7 +921,7 @@ struct DeviceControls: View {
     }
 
     private func dbText(_ value: Double) -> String {
-        String(format: "%.0f dB", value)
+        value.formatted(.number.precision(.fractionLength(0...2))) + " dB"
     }
 }
 

@@ -105,6 +105,18 @@ If the ONE is visible only over USB, Output controls hardware gain in dB.
 In the CLI, `output --macos-volume-db` sets Core Audio volume and
 `output --volume-db` sets the ONE's hardware gain.
 
+## Hardware sliders
+
+Input Gain uses the selected input's hardware range and step size. On the
+tested ONE, Int Mic and Inst cover 0 to 45 dB, and the external microphone
+modes cover 10 to 63 dB. Monitor adjusts the separate direct input mix.
+Neither slider adjusts Mac playback volume.
+
+During a drag, Input Gain, Monitor and USB-only Output reuse a USB connection
+and apply the latest position while you move. If the input changes outside
+OneMaestro during a drag, the app rejects the stale adjustment. Use Refresh
+to read the new source and its gain range.
+
 ## Monitoring
 
 `monitor --volume-db` uses the audible, confirmed direct-input monitor mix send

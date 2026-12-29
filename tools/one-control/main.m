@@ -3,6 +3,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOKit/usb/USBSpec.h>
 #import <IOUSBHost/IOUSBHost.h>
+#import "ONELevelSession.h"
 #include <math.h>
 #include <errno.h>
 #include <float.h>
@@ -698,6 +699,63 @@ static bool set_llm_mix_levels(IOUSBHostDevice *device, uint8_t ext_mic_level, u
                                    &payload,
                                    sizeof(payload));
 }
+
+// The app and CLI share the same UAC validation and direct monitor routing.
+// Never change the selector to service a drag intended for another input.
+@implementation ONELevelSession {
+    IOUSBHostDevice *_device;
+    VolumeState _range;
+    uint8_t _rangeUnit;
+}
+
+- (instancetype)initWithDevice:(IOUSBHostDevice *)device {
+    if (!device) return nil;
+    self = [super init];
+    if (self) _device = device;
+    return self;
+}
+
++ (instancetype)open {
+    return [[self alloc] initWithDevice:open_one_device(false)];
+}
+
+- (void)dealloc {
+    [_device destroy];
+}
+
+- (BOOL)setDb:(double)db unit:(uint8_t)unit {
+    if (_rangeUnit != unit) {
+        VolumeState range = read_volume_state(_device, unit);
+        if (!range.has_minimum || !range.has_maximum) return NO;
+        _range = range;
+        _rangeUnit = unit;
+    }
+    int16_t target = 0;
+    if (!validate_db_value(_range, db, &target)) return NO;
+    if (_range.has_resolution && _range.resolution > 0 &&
+        (target - _range.minimum) % _range.resolution != 0) return NO;
+    return write_s16(_device, unit, kUACFeatureVolume, target);
+}
+
+- (BOOL)setOutputDb:(double)db {
+    return [self setDb:db unit:kOutputFeatureUnit];
+}
+
+- (BOOL)setGainDb:(double)db forPin:(uint8_t)pin {
+    const InputSource *source = NULL;
+    if (!current_source(_device, &source, NULL) || source->pin != pin) return NO;
+    return [self setDb:db unit:source->feature_unit];
+}
+
+- (BOOL)setMonitorDb:(double)db forPin:(uint8_t)pin {
+    const InputSource *source = NULL;
+    uint8_t raw = 0, ext = 0, inst = 0;
+    if (!monitor_mix_raw_from_volume_db(db, &raw) ||
+        !current_source(_device, &source, NULL) || source->pin != pin) return NO;
+    monitor_mix_levels_for_source(source, raw, &ext, &inst);
+    return set_llm_mix_levels(_device, ext, inst);
+}
+@end
 
 static UInt32 coreaudio_property_size(AudioObjectID object_id,
                                       AudioObjectPropertySelector selector,
@@ -2449,7 +2507,7 @@ static bool command_has_argument(int argc, const char *argv[], const char *argum
     return false;
 }
 
-static int run_one_control(int argc, const char *argv[], DeviceOpener open_device) {
+int run_one_control(int argc, const char *argv[], DeviceOpener open_device) {
     @autoreleasepool {
         if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
             print_usage();
@@ -2499,6 +2557,8 @@ static int run_one_control(int argc, const char *argv[], DeviceOpener open_devic
     }
 }
 
+#ifndef ONE_LEVELS_ONLY
 int main(int argc, const char *argv[]) {
     return run_one_control(argc, argv, open_one_device);
 }
+#endif

@@ -17,6 +17,8 @@ static Boolean no_audio_property(AudioObjectID object, const AudioObjectProperty
 @interface FakeONE : NSObject
 @property uint8_t pin;
 @property int opens;
+@property int closes;
+@property int rangeReads;
 @property int selectorReads;
 @property(nonatomic, strong) NSMutableArray<NSString *> *writes;
 @end
@@ -53,7 +55,10 @@ static Boolean no_audio_property(AudioObjectID object, const AudioObjectProperty
     int db;
     switch (request.bRequest) {
         case kUACRequestGetCur: db = output ? -20 : 17; break;
-        case kUACRequestGetMin: db = output ? -64 : (external ? 10 : 0); break;
+        case kUACRequestGetMin:
+            self.rangeReads++;
+            db = output ? -64 : (external ? 10 : 0);
+            break;
         case kUACRequestGetMax: db = output ? 0 : (external ? 63 : 45); break;
         case kUACRequestGetRes: db = 1; break;
         default: return NO;
@@ -61,7 +66,7 @@ static Boolean no_audio_property(AudioObjectID object, const AudioObjectProperty
     write_le16(value, db * 256);
     return YES;
 }
-- (void)destroy {}
+- (void)destroy { self.closes++; }
 @end
 
 static FakeONE *device;
@@ -110,9 +115,46 @@ static NSDictionary *check_command(int expected, const char *argv[], int line) {
 
 #define CHECK(code, ...) check_command(code, (const char *[]){"one-control", __VA_ARGS__, NULL}, __LINE__)
 
+static void check_level_session(void) {
+    device.opens = device.closes = device.rangeReads = 0;
+    device.writes = [NSMutableArray array];
+    @autoreleasepool {
+        ONELevelSession *session = [[ONELevelSession alloc] initWithDevice:open_fake(false)];
+        device.pin = 4;
+        assert([session setGainDb:0 forPin:4]);
+        assert([session setGainDb:45 forPin:4]);
+        assert(![session setGainDb:12.5 forPin:4]); // 1 dB hardware steps
+        assert(device.rangeReads == 1);
+        assert([session setMonitorDb:-63 forPin:4]);
+        assert([session setMonitorDb:0 forPin:4]);
+        assert(([device.writes isEqual:@[@"level 9 0", @"level 9 45", @"vendor 2 63 127", @"vendor 2 63 64"]]));
+
+        // A stale drag must never apply to a different source or switch it back.
+        [device.writes removeAllObjects];
+        device.pin = 3;
+        assert(![session setGainDb:32 forPin:4]);
+        assert(![session setMonitorDb:-10 forPin:4]);
+        assert(device.writes.count == 0 && device.pin == 3);
+        assert([session setGainDb:10 forPin:3]);
+        assert([session setGainDb:63 forPin:3]);
+        assert(device.rangeReads == 2);
+        assert([session setMonitorDb:0 forPin:3]);
+        assert([session setMonitorDb:-63 forPin:3]);
+        assert(([device.writes isEqual:@[@"level 13 10", @"level 13 63", @"vendor 2 0 127", @"vendor 2 63 127"]]));
+
+        [device.writes removeAllObjects];
+        assert([session setOutputDb:-64]);
+        assert([session setOutputDb:0]);
+        assert(([device.writes isEqual:@[@"level 2 -64", @"level 2 0"]]));
+        assert(device.opens == 1 && device.closes == 0);
+    }
+    assert(device.closes == 1);
+}
+
 int main(void) {
     @autoreleasepool {
         device = [FakeONE new];
+        check_level_session();
         device.pin = 1;
         CHECK(64, "self-test", "--dry-run");
         assert(device.opens == 0);

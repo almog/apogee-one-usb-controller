@@ -119,8 +119,14 @@ Expected results:
 - With playback stopped and headphones removed, check that 0% and 100% match
   the system slider and restore the previous level before resuming playback.
 - Check Diagnostics with Refresh. The USB and macOS dB readings can differ.
-- Input source and gain controls update the device.
-- Monitor volume slider and presets update direct monitoring.
+- With the appropriate input connected, check the displayed Input Gain limits.
+  The tested ONE reports 0 to 45 dB for Int Mic and Inst, and 10 to 63 dB for
+  both external mic modes. Verify a small gain change with Refresh.
+- At a comfortable level, drag Input Gain and Monitor individually, pausing
+  mid-drag before releasing. Each adjustment should take effect while moving.
+  Check that Mac playback continues and its volume stays unchanged.
+- Check that the Monitor slider covers −63 to 0 dB and that its presets update
+  direct monitoring. Restore the starting levels.
 - Diagnostics disclosure shows USB IDs, Core Audio UID, UAC entity IDs, and
   monitor request status.
 
