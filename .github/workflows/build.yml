@@ -4,6 +4,12 @@ on:
   push:
   pull_request:
 
+# A newer commit supersedes a queued build on the same branch or PR.
+# Retrying an older commit must not cancel the current build.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
+
 jobs:
   macos:
     runs-on: macos-latest
