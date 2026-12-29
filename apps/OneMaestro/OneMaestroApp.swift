@@ -202,36 +202,31 @@ enum OneControlRunner {
 
 @MainActor
 final class DeviceModel: ObservableObject {
-    @Published var status: DeviceStatus?
-    @Published var outputVolumeDb: Double = -20
-    @Published var outputMuted = false
-    @Published var inputSource = "ext-48v-mic"
-    @Published var inputGainDb: Double = 0
-    @Published var monitorVolumeDb: Double = -48
-    @Published var busy = false
-    @Published var message = ""
-    @Published var lastSeenUID = ""
+    @Published private(set) var status: DeviceStatus?
+    @Published private(set) var outputVolumeDb: Double = -20
+    @Published private(set) var outputMuted = false
+    @Published private(set) var inputSource = "ext-48v-mic"
+    @Published private(set) var inputGainDb: Double = 0
+    @Published private(set) var monitorVolumeDb: Double = -48
+    @Published private(set) var busy = false
+    @Published private(set) var message = ""
+    @Published private(set) var lastSeenUID = ""
 
-    private var syncingFromDevice = false
+    private enum Level { case output, gain, monitor }
+
+    private let defaults: UserDefaults
+    private let run: @MainActor ([String]) async throws -> String
     private var busyCount = 0
-    private var outputVolumeApplyRunning = false
-    private var outputVolumeNeedsApply = false
-    private var inputGainApplyRunning = false
-    private var inputGainNeedsApply = false
-    private var monitorVolumeApplyRunning = false
-    private var monitorVolumeNeedsApply = false
+    private var statusRevision = 0
+    private var pendingLevels: [Level: [String]] = [:]
+    private var activeLevels: Set<Level> = []
     private var observedCoreAudioOutputControlID: AudioObjectID?
     private var coreAudioOutputVolumeListener: AudioObjectPropertyListenerBlock?
 
-    var shouldIgnoreControlChanges: Bool {
-        syncingFromDevice || busy
-    }
-
-    var shouldIgnoreSliderChanges: Bool {
-        syncingFromDevice
-    }
-
-    init() {
+    init(defaults: UserDefaults = .standard,
+         run: @escaping @MainActor ([String]) async throws -> String = OneControlRunner.run) {
+        self.defaults = defaults
+        self.run = run
         loadPersistedState()
     }
 
@@ -264,114 +259,99 @@ final class DeviceModel: ObservableObject {
     }
 
     func refresh() async {
-        await runAndReload(nil)
+        guard !busy else { return }
+        beginBusy()
+        defer { endBusy() }
+        await reloadStatus()
     }
 
     func pollStatus() async {
         while !Task.isCancelled {
             if !busy {
-                await reloadStatus(showBusy: false)
+                await reloadStatus()
             }
             try? await Task.sleep(for: .seconds(2))
         }
     }
 
-    func applyOutputVolume() async {
-        await runAndReload(outputVolumeCommand())
+    // Only UI binding setters and explicit buttons initiate writes. Device reads update
+    // the published values directly, even when SwiftUI renders the changes later.
+    func setOutputVolume(_ value: Double) {
+        guard value.isFinite, outputRange.contains(value) else { return }
+        outputVolumeDb = value
+        let option = usesCoreAudioOutputVolume ? "--macos-volume-db" : "--volume-db"
+        scheduleLevel(.output, command: ["output", option, dbArgument(value)])
     }
 
-    func scheduleOutputVolumeApply() {
-        outputVolumeNeedsApply = true
-        guard !outputVolumeApplyRunning else { return }
-        outputVolumeApplyRunning = true
-
-        Task { @MainActor in
-            while self.outputVolumeNeedsApply {
-                self.outputVolumeNeedsApply = false
-                await self.runCommand(self.outputVolumeCommand(), reload: false)
-                try? await Task.sleep(for: .milliseconds(40))
-            }
-            self.outputVolumeApplyRunning = false
+    func setOutputMuted(_ muted: Bool) {
+        guard !busy, muted != outputMuted else { return }
+        outputMuted = muted
+        performUpdate {
+            await self.runCommand(["output", "--mute", muted ? "on" : "off"], reload: true)
         }
     }
 
-    func applyOutputMute() async {
-        await runAndReload(["output", "--mute", outputMuted ? "on" : "off"])
-    }
-
-    func applyInputSource() async {
-        if await runCommand(["input", "--source", inputSource], reload: true) {
-            await runCommand(["monitor", "--volume-db", dbArgument(monitorVolumeDb)], reload: false)
-        }
-    }
-
-    func applyInputGain() async {
-        await runAndReload(["input", "--gain-db", dbArgument(inputGainDb)])
-    }
-
-    func scheduleInputGainApply() {
-        inputGainNeedsApply = true
-        guard !inputGainApplyRunning else { return }
-        inputGainApplyRunning = true
-
-        Task { @MainActor in
-            while self.inputGainNeedsApply {
-                self.inputGainNeedsApply = false
-                await self.runCommand(["input", "--gain-db", self.dbArgument(self.inputGainDb)], reload: false)
-                try? await Task.sleep(for: .milliseconds(40))
-            }
-            self.inputGainApplyRunning = false
-        }
-    }
-
-    func dryRunMonitorVolume() async {
-        await runCommand(["monitor", "--volume-db", dbArgument(monitorVolumeDb), "--dry-run"], reload: false)
-    }
-
-    func applyMonitorVolume() async {
-        await runCommand(["monitor", "--volume-db", dbArgument(monitorVolumeDb)], reload: false)
-    }
-
-    func scheduleMonitorVolumeApply() {
-        monitorVolumeNeedsApply = true
-        guard !monitorVolumeApplyRunning else { return }
-        monitorVolumeApplyRunning = true
-
-        Task { @MainActor in
-            while self.monitorVolumeNeedsApply {
-                self.monitorVolumeNeedsApply = false
+    func setInputSource(_ source: String) {
+        guard !busy, source != inputSource else { return }
+        inputSource = source
+        performUpdate {
+            if await self.runCommand(["input", "--source", source], reload: true) {
                 await self.runCommand(["monitor", "--volume-db", self.dbArgument(self.monitorVolumeDb)], reload: false)
-                try? await Task.sleep(for: .milliseconds(40))
             }
-            self.monitorVolumeApplyRunning = false
         }
     }
 
-    func applyMonitorPreset(_ db: Double) async {
-        monitorVolumeDb = min(max(db, monitorRange.lowerBound), monitorRange.upperBound)
-        await applyMonitorVolume()
+    func setInputGain(_ value: Double) {
+        guard value.isFinite, inputGainRange.contains(value) else { return }
+        inputGainDb = value
+        scheduleLevel(.gain, command: ["input", "--gain-db", dbArgument(value)])
     }
 
-    private func runAndReload(_ command: [String]?) async {
-        if let command {
-            await runCommand(command, reload: true)
-        } else {
-            await reloadStatus()
+    func setMonitorVolume(_ value: Double) {
+        guard value.isFinite, monitorRange.contains(value) else { return }
+        monitorVolumeDb = value
+        scheduleLevel(.monitor, command: ["monitor", "--volume-db", dbArgument(value)])
+    }
+
+    func dryRunMonitorVolume() {
+        let db = dbArgument(monitorVolumeDb)
+        performUpdate {
+            await self.runCommand(["monitor", "--volume-db", db, "--dry-run"], reload: false)
+        }
+    }
+
+    private func scheduleLevel(_ level: Level, command: [String]) {
+        // Keep the latest user request separate from values coming back from the device.
+        pendingLevels[level] = command
+        guard activeLevels.insert(level).inserted else { return }
+        performUpdate {
+            defer { self.activeLevels.remove(level) }
+            while let command = self.pendingLevels.removeValue(forKey: level) {
+                await self.runCommand(command, reload: false)
+                try? await Task.sleep(for: .milliseconds(40))
+            }
+        }
+    }
+
+    private func performUpdate(_ action: @escaping @MainActor () async -> Void) {
+        // Invalidate any poll already in flight before yielding to the helper.
+        statusRevision += 1
+        beginBusy()
+        Task { @MainActor in
+            defer { self.endBusy() }
+            await action()
         }
     }
 
     @discardableResult
     private func runCommand(_ command: [String], reload: Bool) async -> Bool {
-        beginBusy()
-        defer { endBusy() }
-
         do {
-            let output = try await OneControlRunner.run(jsonCommand(command))
+            let output = try await run(jsonCommand(command))
             let result = try JSONDecoder().decode(CommandEnvelope.self, from: Data(output.utf8))
             message = result.message
             persistEditableState()
             if reload {
-                await reloadStatus(showBusy: false)
+                await reloadStatus()
             }
             return true
         } catch {
@@ -380,36 +360,32 @@ final class DeviceModel: ObservableObject {
         }
     }
 
-    private func reloadStatus(showBusy: Bool = true) async {
-        if showBusy {
-            beginBusy()
-        }
-        defer {
-            if showBusy {
-                endBusy()
-            }
-        }
-
+    private func reloadStatus() async {
+        statusRevision += 1
+        let revision = statusRevision
+        let levelsInFlight = activeLevels
         do {
-            let output = try await OneControlRunner.run(["status", "--json"])
+            let output = try await run(["status", "--json"])
+            guard revision == statusRevision else { return }
             let decoded = try JSONDecoder().decode(StatusEnvelope.self, from: Data(output.utf8))
-            syncingFromDevice = true
             status = decoded.device
-            outputVolumeDb = coreAudioOutputControl?.values.decibels ??
-                decoded.device.uac.mainOutput.volume.currentDb ??
-                outputVolumeDb
-            outputMuted = decoded.device.uac.mainOutput.mute ?? false
+            if !levelsInFlight.contains(.output) {
+                outputVolumeDb = coreAudioOutputControl?.values.decibels ??
+                    decoded.device.uac.mainOutput.volume.currentDb ??
+                    outputVolumeDb
+            }
+            outputMuted = decoded.device.uac.mainOutput.mute ?? outputMuted
             inputSource = decoded.device.uac.input.currentSource?.cliName ?? inputSource
-            inputGainDb = decoded.device.uac.input.currentGain?.currentDb ?? inputGainDb
+            if !levelsInFlight.contains(.gain) {
+                inputGainDb = decoded.device.uac.input.currentGain?.currentDb ?? inputGainDb
+            }
             lastSeenUID = decoded.device.coreAudio.uid ?? lastSeenUID
             updateCoreAudioOutputVolumeObserver()
-            syncingFromDevice = false
             persistEditableState()
             message = "Ready"
         } catch {
-            syncingFromDevice = true
+            guard revision == statusRevision else { return }
             status = nil
-            syncingFromDevice = false
             message = error.localizedDescription
         }
     }
@@ -433,13 +409,6 @@ final class DeviceModel: ObservableObject {
 
     private func dbArgument(_ value: Double) -> String {
         String(format: "%.0f", value)
-    }
-
-    private func outputVolumeCommand() -> [String] {
-        if usesCoreAudioOutputVolume {
-            return ["output", "--macos-volume-db", dbArgument(outputVolumeDb)]
-        }
-        return ["output", "--volume-db", dbArgument(outputVolumeDb)]
     }
 
     private func updateCoreAudioOutputVolumeObserver() {
@@ -484,13 +453,13 @@ final class DeviceModel: ObservableObject {
     }
 
     private func refreshCoreAudioOutputVolumeFromObserver() {
-        guard let controlID = observedCoreAudioOutputControlID,
+        guard !activeLevels.contains(.output),
+              let controlID = observedCoreAudioOutputControlID,
+              coreAudioOutputControl?.id == Int(controlID),
               let db = readCoreAudioOutputVolumeDb(controlID: controlID) else {
             return
         }
-        syncingFromDevice = true
         outputVolumeDb = db
-        syncingFromDevice = false
         persistEditableState()
     }
 
@@ -519,7 +488,6 @@ final class DeviceModel: ObservableObject {
     }
 
     private func loadPersistedState() {
-        let defaults = UserDefaults.standard
         if defaults.object(forKey: "outputVolumeDb") != nil {
             outputVolumeDb = defaults.double(forKey: "outputVolumeDb")
         }
@@ -541,7 +509,6 @@ final class DeviceModel: ObservableObject {
     }
 
     private func persistEditableState() {
-        let defaults = UserDefaults.standard
         defaults.set(outputVolumeDb, forKey: "outputVolumeDb")
         defaults.set(outputMuted, forKey: "outputMuted")
         defaults.set(inputSource, forKey: "inputSource")
@@ -553,6 +520,15 @@ final class DeviceModel: ObservableObject {
 
 struct ContentView: View {
     @StateObject private var model = DeviceModel()
+
+    var body: some View {
+        DeviceControls(model: model)
+            .task { await model.pollStatus() }
+    }
+}
+
+struct DeviceControls: View {
+    @ObservedObject var model: DeviceModel
     private let monitorPresets: [(label: String, value: Double)] = [
         ("Silent", -63),
         ("Quiet", -54),
@@ -573,9 +549,6 @@ struct ContentView: View {
         }
         .padding(22)
         .frame(minWidth: 620, minHeight: 540)
-        .task {
-            await model.pollStatus()
-        }
     }
 
     private var header: some View {
@@ -602,20 +575,13 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("Output")
             HStack(spacing: 12) {
-                Slider(value: $model.outputVolumeDb, in: model.outputRange, step: 1)
-                    .onChange(of: model.outputVolumeDb) {
-                        guard !model.shouldIgnoreSliderChanges else { return }
-                        model.scheduleOutputVolumeApply()
-                    }
+                Slider(value: Binding(get: { model.outputVolumeDb }, set: model.setOutputVolume),
+                       in: model.outputRange, step: 1)
                 Text(dbText(model.outputVolumeDb))
                     .monospacedDigit()
                     .frame(width: 72, alignment: .trailing)
             }
-            Toggle("Mute", isOn: $model.outputMuted)
-                .onChange(of: model.outputMuted) {
-                    guard !model.shouldIgnoreControlChanges else { return }
-                    Task { await model.applyOutputMute() }
-                }
+            Toggle("Mute", isOn: Binding(get: { model.outputMuted }, set: model.setOutputMuted))
                 .disabled(model.busy)
             if let outputComparisonLine {
                 Text(outputComparisonLine)
@@ -629,27 +595,20 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("Input")
             HStack(spacing: 12) {
-                Picker("Source", selection: $model.inputSource) {
+                Picker("Source", selection: Binding(get: { model.inputSource }, set: model.setInputSource)) {
                     ForEach(model.status?.uac.input.sources ?? []) { source in
                         Text(source.name).tag(source.cliName)
                     }
                 }
                 .pickerStyle(.segmented)
-                .onChange(of: model.inputSource) {
-                    guard !model.shouldIgnoreControlChanges else { return }
-                    Task { await model.applyInputSource() }
-                }
                 .disabled(model.busy)
             }
             Text(inputModeLine)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             HStack(spacing: 12) {
-                Slider(value: $model.inputGainDb, in: model.inputGainRange, step: 1)
-                    .onChange(of: model.inputGainDb) {
-                        guard !model.shouldIgnoreSliderChanges else { return }
-                        model.scheduleInputGainApply()
-                    }
+                Slider(value: Binding(get: { model.inputGainDb }, set: model.setInputGain),
+                       in: model.inputGainRange, step: 1)
                 Text(dbText(model.inputGainDb))
                     .monospacedDigit()
                     .frame(width: 72, alignment: .trailing)
@@ -661,17 +620,14 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("Monitor")
             HStack(spacing: 12) {
-                Slider(value: $model.monitorVolumeDb, in: model.monitorRange, step: 1)
-                    .onChange(of: model.monitorVolumeDb) {
-                        guard !model.shouldIgnoreSliderChanges else { return }
-                        model.scheduleMonitorVolumeApply()
-                    }
+                Slider(value: Binding(get: { model.monitorVolumeDb }, set: model.setMonitorVolume),
+                       in: model.monitorRange, step: 1)
                     .disabled(!(model.status?.monitor.directInputMixWrite.enabled ?? false))
                 Text(dbText(model.monitorVolumeDb))
                     .monospacedDigit()
                     .frame(width: 72, alignment: .trailing)
                 Button {
-                    Task { await model.dryRunMonitorVolume() }
+                    model.dryRunMonitorVolume()
                 } label: {
                     Label("Dry Run", systemImage: "doc.text.magnifyingglass")
                 }
@@ -680,7 +636,7 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 ForEach(monitorPresets, id: \.label) { preset in
                     Button(preset.label) {
-                        Task { await model.applyMonitorPreset(preset.value) }
+                        model.setMonitorVolume(preset.value)
                     }
                     .disabled(model.busy || !(model.status?.monitor.directInputMixWrite.enabled ?? false))
                 }
@@ -832,6 +788,7 @@ struct ContentView: View {
     }
 }
 
+#if !ONE_MAESTRO_TESTS
 @main
 struct OneMaestroApp: App {
     var body: some Scene {
@@ -841,3 +798,4 @@ struct OneMaestroApp: App {
         .windowStyle(.titleBar)
     }
 }
+#endif

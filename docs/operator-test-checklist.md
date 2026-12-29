@@ -8,6 +8,7 @@ Run live checks outside the Codex sandbox.
 ```sh
 make one-control
 make app
+make test
 make package
 ```
 
@@ -15,6 +16,7 @@ Expected results:
 
 - `.build/one-control` exists.
 - `.build/OneMaestro.app` exists.
+- The simulated CLI and app tests pass, even with the ONE disconnected.
 - `.build/OneMaestro.zip` exists.
 
 Last checked on May 4, 2026: `make package` completed and refreshed
@@ -68,6 +70,16 @@ Expected results:
 - `status --json` reports the selected source and gain.
 
 ## Direct Monitor Volume
+
+Preview a change without writing it.
+
+```sh
+.build/one-control monitor --json --dry-run --volume-db -48
+```
+
+Check that `dryRun` is true and `changed` is false. With the ONE connected,
+the selected source should match `status --json`. The active mix level should
+be 48 and the inactive one should be 63.
 
 Keep headphone/speaker level conservative. For the currently selected external
 mic source:

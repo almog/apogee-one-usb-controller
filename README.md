@@ -44,8 +44,12 @@ Known limits:
 ```sh
 make one-control
 make app
+make test
 make package
 ```
+
+`make test` runs the CLI and SwiftUI regression tests with simulated hardware.
+It works without a connected ONE.
 
 Build outputs:
 
@@ -69,7 +73,7 @@ Useful read commands:
 .build/one-control output --json
 .build/one-control input --json
 .build/one-control monitor --json
-.build/one-control self-test
+.build/one-control monitor --volume-db -48 --dry-run --json
 ```
 
 Examples that change hardware state:
@@ -80,8 +84,12 @@ Examples that change hardware state:
 .build/one-control monitor --volume-db -48
 ```
 
-`self-test` performs no-op writes: it writes current values back to the same
-controls, then verifies readback.
+The helper checks all requested changes and level ranges before sending the
+first write. A USB failure during a sequence can still leave earlier changes
+in effect.
+
+`.build/one-control self-test` writes current values back to the same controls,
+then verifies readback. It takes no arguments and rejects `--dry-run`.
 
 ## Monitoring
 
@@ -89,6 +97,10 @@ controls, then verifies readback.
 from the legacy `ONEUSB::UpdateLLM()` path. Raw hardware values are inverted:
 `0` is loud and `63` is silent or near-silent, so the CLI exposes a conventional
 `-63..0 dB` user range.
+
+`monitor --volume-db -48 --dry-run` reads the selected input and previews the
+two mix levels without writing them. If the input is unavailable, the preview
+shows only the raw attenuation.
 
 The older `bRequest=0x06` attenuation path is still available as
 `--legacy-volume-db`/`--legacy-attenuation-db`; the device accepts it, but live

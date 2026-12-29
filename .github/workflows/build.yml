@@ -14,3 +14,6 @@ jobs:
 
       - name: Build helper and app
         run: make one-control app
+
+      - name: Test with simulated hardware
+        run: make test

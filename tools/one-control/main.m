@@ -5,6 +5,7 @@
 #import <IOUSBHost/IOUSBHost.h>
 #include <math.h>
 #include <errno.h>
+#include <float.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -236,8 +237,9 @@ static bool parse_on_off(const char *text, uint8_t *value) {
 
 static bool parse_u8_arg(const char *text, uint8_t *value) {
     char *end = NULL;
+    errno = 0;
     long parsed = strtol(text, &end, 0);
-    if (!end || *end != '\0' || parsed < 0 || parsed > 255) {
+    if (end == text || *end != '\0' || errno == ERANGE || parsed < 0 || parsed > UINT8_MAX) {
         return false;
     }
     *value = (uint8_t)parsed;
@@ -246,17 +248,18 @@ static bool parse_u8_arg(const char *text, uint8_t *value) {
 
 static bool parse_double_arg(const char *text, double *value) {
     char *end = NULL;
+    errno = 0;
     double parsed = strtod(text, &end);
-    if (!end || *end != '\0') {
+    if (end == text || *end != '\0' || errno == ERANGE || !isfinite(parsed)) {
         return false;
     }
     *value = parsed;
     return true;
 }
 
-static bool open_one_device(IOUSBHostDevice **out_device) {
-    *out_device = nil;
+typedef IOUSBHostDevice *(*DeviceOpener)(bool optional);
 
+static IOUSBHostDevice *open_one_device(bool optional) {
     CFMutableDictionaryRef matching = [IOUSBHostDevice createMatchingDictionaryWithVendorID:@(kApogeeVendorID)
                                                                                   productID:@(kApogeeOneProductID)
                                                                                   bcdDevice:nil
@@ -266,14 +269,18 @@ static bool open_one_device(IOUSBHostDevice **out_device) {
                                                                                       speed:nil
                                                                              productIDArray:nil];
     if (!matching) {
-        fputs("Could not create IOUSBHostDevice matching dictionary.\n", stderr);
-        return false;
+        if (!optional) {
+            fputs("Could not create IOUSBHostDevice matching dictionary.\n", stderr);
+        }
+        return nil;
     }
 
     io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
     if (service == IO_OBJECT_NULL) {
-        fputs("Apogee ONE USB device 0x0c60:0x0003 was not found.\n", stderr);
-        return false;
+        if (!optional) {
+            fputs("Apogee ONE USB device 0x0c60:0x0003 was not found.\n", stderr);
+        }
+        return nil;
     }
 
     NSError *error = nil;
@@ -285,14 +292,12 @@ static bool open_one_device(IOUSBHostDevice **out_device) {
                                                          interestHandler:nil];
     IOObjectRelease(service);
 
-    if (!device) {
+    if (!device && !optional) {
         print_nserror("IOUSBHostDevice init", error);
         fputs("The Codex sandbox can block IOUSBHost access; run outside the sandbox if needed.\n", stderr);
-        return false;
     }
 
-    *out_device = device;
-    return true;
+    return device;
 }
 
 static bool send_uac_control(IOUSBHostDevice *device,
@@ -481,8 +486,8 @@ static bool validate_db_value(VolumeState state, double db, int16_t *fixed_value
         return false;
     }
 
-    int16_t fixed = double_to_fixed_db(db);
-    if (fixed < state.minimum || fixed > state.maximum) {
+    // Check the original value before rounding and narrowing to signed 8.8 dB.
+    if (!isfinite(db) || db < fixed_db_to_double(state.minimum) || db > fixed_db_to_double(state.maximum)) {
         fprintf(stderr,
                 "Value %.2f dB is outside range %.2f..%.2f dB.\n",
                 db,
@@ -491,7 +496,7 @@ static bool validate_db_value(VolumeState state, double db, int16_t *fixed_value
         return false;
     }
 
-    *fixed_value = fixed;
+    *fixed_value = double_to_fixed_db(db);
     return true;
 }
 
@@ -569,15 +574,6 @@ static bool set_input_source(IOUSBHostDevice *device, const InputSource *source)
     return write_u8(device, kInputSelectorUnit, kUACSelectorControl, source->pin);
 }
 
-static bool set_volume_db(IOUSBHostDevice *device, uint8_t entity_id, double db) {
-    VolumeState state = read_volume_state(device, entity_id);
-    int16_t fixed = 0;
-    if (!validate_db_value(state, db, &fixed)) {
-        return false;
-    }
-    return write_s16(device, entity_id, kUACFeatureVolume, fixed);
-}
-
 static bool set_volume_fixed(IOUSBHostDevice *device, uint8_t entity_id, int16_t fixed) {
     VolumeState state = read_volume_state(device, entity_id);
     if (!state.has_minimum || !state.has_maximum) {
@@ -598,12 +594,12 @@ static bool set_volume_fixed(IOUSBHostDevice *device, uint8_t entity_id, int16_t
 static bool monitor_attenuation_request_value(double attenuation_db,
                                               int *rounded_attenuation,
                                               int16_t *request_value) {
-    int rounded = (int)llround(attenuation_db);
-    if (rounded < 0 || rounded > 96) {
+    if (!isfinite(attenuation_db) || attenuation_db < 0 || attenuation_db > 96) {
         fprintf(stderr, "Monitor attenuation %.2f dB is outside range 0..96 dB.\n", attenuation_db);
         return false;
     }
 
+    int rounded = (int)llround(attenuation_db);
     if (rounded_attenuation) {
         *rounded_attenuation = rounded;
     }
@@ -637,21 +633,20 @@ static bool set_monitor_attenuation_db(IOUSBHostDevice *device,
                                        0);
 }
 
-static bool validate_llm_mix_level(const char *label, uint8_t level) {
-    if (level > 63) {
-        fprintf(stderr, "%s %u is outside range 0..63.\n", label, level);
+static bool parse_llm_mix_level(const char *label, const char *text, uint8_t *level) {
+    if (!parse_u8_arg(text, level) || *level > 63) {
+        fprintf(stderr, "Invalid %s value '%s'. Expected an integer from 0 to 63.\n", label, text);
         return false;
     }
     return true;
 }
 
 static bool monitor_mix_raw_from_attenuation_db(double attenuation_db, uint8_t *raw_level) {
-    int rounded = (int)llround(attenuation_db);
-    if (rounded < 0 || rounded > 63) {
+    if (!isfinite(attenuation_db) || attenuation_db < 0 || attenuation_db > 63) {
         fprintf(stderr, "Monitor attenuation %.2f dB is outside range 0..63 dB.\n", attenuation_db);
         return false;
     }
-    *raw_level = (uint8_t)rounded;
+    *raw_level = (uint8_t)llround(attenuation_db);
     return true;
 }
 
@@ -732,23 +727,6 @@ static bool coreaudio_get(AudioObjectID object_id,
     };
     return AudioObjectHasProperty(object_id, &address) &&
            AudioObjectGetPropertyData(object_id, &address, 0, NULL, size, data) == noErr;
-}
-
-static bool coreaudio_set(AudioObjectID object_id,
-                          AudioObjectPropertySelector selector,
-                          AudioObjectPropertyScope scope,
-                          const void *data,
-                          UInt32 size) {
-    AudioObjectPropertyAddress address = {
-        .mSelector = selector,
-        .mScope = scope,
-        .mElement = kAudioObjectPropertyElementMain,
-    };
-    Boolean settable = false;
-    return AudioObjectHasProperty(object_id, &address) &&
-           AudioObjectIsPropertySettable(object_id, &address, &settable) == noErr &&
-           settable &&
-           AudioObjectSetPropertyData(object_id, &address, 0, NULL, size, data) == noErr;
 }
 
 static bool coreaudio_get_qualified(AudioObjectID object_id,
@@ -994,13 +972,6 @@ static bool coreaudio_get_range(AudioObjectID object_id,
     return coreaudio_get(object_id, selector, scope, range, &size) && size == sizeof(*range);
 }
 
-static bool coreaudio_set_float32(AudioObjectID object_id,
-                                  AudioObjectPropertySelector selector,
-                                  AudioObjectPropertyScope scope,
-                                  Float32 value) {
-    return coreaudio_set(object_id, selector, scope, &value, sizeof(value));
-}
-
 static AudioObjectID coreaudio_find_control(AudioObjectID device_id,
                                             UInt32 class_id,
                                             UInt32 control_scope) {
@@ -1040,7 +1011,13 @@ static AudioObjectID coreaudio_find_control(AudioObjectID device_id,
     return found;
 }
 
-static bool set_coreaudio_output_volume_db(double db) {
+static const AudioObjectPropertyAddress kOutputDecibels = {
+    .mSelector = kAudioLevelControlPropertyDecibelValue,
+    .mScope = kAudioObjectPropertyScopeGlobal,
+    .mElement = kAudioObjectPropertyElementMain,
+};
+
+static bool prepare_coreaudio_output_volume_db(double db, AudioObjectID *output_control) {
     AudioObjectID one = find_coreaudio_one();
     if (one == kAudioObjectUnknown) {
         fputs("Cannot set macOS output volume: Core Audio ONE device is unavailable.\n", stderr);
@@ -1054,11 +1031,15 @@ static bool set_coreaudio_output_volume_db(double db) {
     }
 
     AudioValueRange range = {0, 0};
-    if (coreaudio_get_range(control,
-                            kAudioLevelControlPropertyDecibelRange,
-                            kAudioObjectPropertyScopeGlobal,
-                            &range) &&
-        (db < range.mMinimum || db > range.mMaximum)) {
+    if (!coreaudio_get_range(control,
+                             kAudioLevelControlPropertyDecibelRange,
+                             kAudioObjectPropertyScopeGlobal,
+                             &range) ||
+        !isfinite(range.mMinimum) || !isfinite(range.mMaximum) || range.mMinimum > range.mMaximum) {
+        fputs("Cannot set macOS output volume: Core Audio did not return a valid dB range.\n", stderr);
+        return false;
+    }
+    if (!isfinite(db) || fabs(db) > FLT_MAX || db < range.mMinimum || db > range.mMaximum) {
         fprintf(stderr,
                 "macOS output volume %.2f dB is outside range %.2f..%.2f dB.\n",
                 db,
@@ -1067,11 +1048,19 @@ static bool set_coreaudio_output_volume_db(double db) {
         return false;
     }
 
+    Boolean settable = false;
+    if (!AudioObjectHasProperty(control, &kOutputDecibels) ||
+        AudioObjectIsPropertySettable(control, &kOutputDecibels, &settable) != noErr || !settable) {
+        fputs("Cannot set macOS output volume: Core Audio volume is not writable.\n", stderr);
+        return false;
+    }
+    *output_control = control;
+    return true;
+}
+
+static bool set_coreaudio_output_volume_db(AudioObjectID control, double db) {
     Float32 value = (Float32)db;
-    if (!coreaudio_set_float32(control,
-                               kAudioLevelControlPropertyDecibelValue,
-                               kAudioObjectPropertyScopeGlobal,
-                               value)) {
+    if (AudioObjectSetPropertyData(control, &kOutputDecibels, 0, NULL, sizeof(value), &value) != noErr) {
         fputs("Cannot set macOS output volume: Core Audio rejected the write.\n", stderr);
         return false;
     }
@@ -1914,57 +1903,83 @@ static int command_status(IOUSBHostDevice *device, int argc, const char *argv[])
 }
 
 static int command_output(IOUSBHostDevice *device, int argc, const char *argv[]) {
-    bool changed = false;
     bool json = false;
+    bool macos_volume = false;
+    double db = 0;
+    uint8_t mute = 0;
+    uint8_t headphone_mute = 0;
+    int volume_arg = 0;
+    int mute_arg = 0;
+    int headphone_mute_arg = 0;
+
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) {
             json = true;
-        } else if (strcmp(argv[i], "--volume-db") == 0 && i + 1 < argc) {
-            double db = 0;
-            if (!parse_double_arg(argv[++i], &db)) {
-                fprintf(stderr, "Invalid --volume-db value: %s\n", argv[i]);
+        } else if ((strcmp(argv[i], "--volume-db") == 0 || strcmp(argv[i], "--macos-volume-db") == 0) &&
+                   i + 1 < argc) {
+            if (volume_arg) {
+                fputs("Use only one output volume argument.\n", stderr);
                 return 64;
             }
-            if (!set_volume_db(device, kOutputFeatureUnit, db)) {
-                return 1;
-            }
-            changed = true;
-        } else if (strcmp(argv[i], "--macos-volume-db") == 0 && i + 1 < argc) {
-            double db = 0;
+            volume_arg = i;
+            macos_volume = strcmp(argv[i], "--macos-volume-db") == 0;
             if (!parse_double_arg(argv[++i], &db)) {
-                fprintf(stderr, "Invalid --macos-volume-db value: %s\n", argv[i]);
+                fprintf(stderr, "Invalid %s value: %s\n", argv[volume_arg], argv[i]);
                 return 64;
             }
-            if (!set_coreaudio_output_volume_db(db)) {
-                return 1;
-            }
-            changed = true;
         } else if (strcmp(argv[i], "--mute") == 0 && i + 1 < argc) {
-            uint8_t mute = 0;
+            if (mute_arg) {
+                fputs("Use --mute only once.\n", stderr);
+                return 64;
+            }
+            mute_arg = i;
             if (!parse_on_off(argv[++i], &mute)) {
                 fprintf(stderr, "Invalid --mute value: %s\n", argv[i]);
                 return 64;
             }
-            if (!write_mute(device, kOutputFeatureUnit, mute)) {
-                return 1;
-            }
-            changed = true;
         } else if (strcmp(argv[i], "--headphone-mute") == 0 && i + 1 < argc) {
-            uint8_t mute = 0;
-            if (!parse_on_off(argv[++i], &mute)) {
+            if (headphone_mute_arg) {
+                fputs("Use --headphone-mute only once.\n", stderr);
+                return 64;
+            }
+            headphone_mute_arg = i;
+            if (!parse_on_off(argv[++i], &headphone_mute)) {
                 fprintf(stderr, "Invalid --headphone-mute value: %s\n", argv[i]);
                 return 64;
             }
-            if (!write_mute(device, kHeadphoneFeatureUnit, mute)) {
-                return 1;
-            }
-            changed = true;
         } else {
             fprintf(stderr, "Unknown output argument: %s\n", argv[i]);
             return 64;
         }
     }
 
+    // Validate every requested change before writing, then preserve the caller's mute/volume order.
+    int16_t fixed = 0;
+    AudioObjectID control = kAudioObjectUnknown;
+    if (volume_arg) {
+        bool valid = macos_volume
+            ? prepare_coreaudio_output_volume_db(db, &control)
+            : validate_db_value(read_volume_state(device, kOutputFeatureUnit), db, &fixed);
+        if (!valid) {
+            return 1;
+        }
+    }
+    for (int i = 2; i < argc; i++) {
+        if (i == volume_arg) {
+            bool ok = macos_volume
+                ? set_coreaudio_output_volume_db(control, db)
+                : write_s16(device, kOutputFeatureUnit, kUACFeatureVolume, fixed);
+            if (!ok) {
+                return 1;
+            }
+        } else if (i == mute_arg && !write_mute(device, kOutputFeatureUnit, mute)) {
+            return 1;
+        } else if (i == headphone_mute_arg && !write_mute(device, kHeadphoneFeatureUnit, headphone_mute)) {
+            return 1;
+        }
+    }
+
+    bool changed = volume_arg || mute_arg || headphone_mute_arg;
     if (json) {
         NSMutableDictionary *result = json_command_result(@"output",
                                                           changed,
@@ -1986,7 +2001,6 @@ static int command_output(IOUSBHostDevice *device, int argc, const char *argv[])
 
 static int command_input(IOUSBHostDevice *device, int argc, const char *argv[]) {
     const InputSource *selected_source = NULL;
-    bool set_source = false;
     bool set_gain = false;
     bool json = false;
     double gain_db = 0;
@@ -1994,28 +2008,34 @@ static int command_input(IOUSBHostDevice *device, int argc, const char *argv[]) 
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--json") == 0) {
             json = true;
+        } else if (selected_source && (strcmp(argv[i], "--source") == 0 ||
+                                       strcmp(argv[i], "--source-pin") == 0 ||
+                                       strcmp(argv[i], "--source-unit") == 0)) {
+            fputs("Use only one input source argument.\n", stderr);
+            return 64;
         } else if (strcmp(argv[i], "--source") == 0 && i + 1 < argc) {
             if (!(selected_source = source_for_name(argv[++i]))) {
                 fprintf(stderr, "Invalid --source value: %s\n", argv[i]);
                 fputs("Valid sources: int-mic, ext-mic, ext-48v-mic, inst\n", stderr);
                 return 64;
             }
-            set_source = true;
         } else if (strcmp(argv[i], "--source-pin") == 0 && i + 1 < argc) {
             uint8_t pin = 0;
             if (!parse_u8_arg(argv[++i], &pin) || !(selected_source = source_for_pin(pin))) {
                 fprintf(stderr, "Invalid --source-pin value: %s\n", argv[i]);
                 return 64;
             }
-            set_source = true;
         } else if (strcmp(argv[i], "--source-unit") == 0 && i + 1 < argc) {
             uint8_t unit = 0;
             if (!parse_u8_arg(argv[++i], &unit) || !(selected_source = source_for_feature_unit(unit))) {
                 fprintf(stderr, "Invalid --source-unit value: %s\n", argv[i]);
                 return 64;
             }
-            set_source = true;
         } else if (strcmp(argv[i], "--gain-db") == 0 && i + 1 < argc) {
+            if (set_gain) {
+                fputs("Use --gain-db only once.\n", stderr);
+                return 64;
+            }
             if (!parse_double_arg(argv[++i], &gain_db)) {
                 fprintf(stderr, "Invalid --gain-db value: %s\n", argv[i]);
                 return 64;
@@ -2027,31 +2047,37 @@ static int command_input(IOUSBHostDevice *device, int argc, const char *argv[]) 
         }
     }
 
-    if (set_source && !set_input_source(device, selected_source)) {
-        return 1;
-    }
-
+    // The target feature's range is readable before switching the selector (including 48V).
+    const InputSource *gain_source = selected_source;
+    int16_t fixed_gain = 0;
     if (set_gain) {
-        const InputSource *gain_source = selected_source;
         if (!gain_source && !current_source(device, &gain_source, NULL)) {
             fputs("Cannot set input gain: current input source is unavailable.\n", stderr);
             return 1;
         }
-        if (!set_volume_db(device, gain_source->feature_unit, gain_db)) {
+        if (!validate_db_value(read_volume_state(device, gain_source->feature_unit), gain_db, &fixed_gain)) {
             return 1;
         }
     }
 
+    if (selected_source && !set_input_source(device, selected_source)) {
+        return 1;
+    }
+    if (set_gain && !write_s16(device, gain_source->feature_unit, kUACFeatureVolume, fixed_gain)) {
+        return 1;
+    }
+
+    bool changed = selected_source || set_gain;
     if (json) {
         NSMutableDictionary *result = json_command_result(@"input",
-                                                          set_source || set_gain,
+                                                          changed,
                                                           false,
-                                                          (set_source || set_gain) ? @"Input updated" : @"Input status");
+                                                          changed ? @"Input updated" : @"Input status");
         [result setObject:json_input_status(device) forKey:@"input"];
         return print_json_object(result);
     }
 
-    if (set_source || set_gain) {
+    if (changed) {
         puts("input: updated");
     }
     print_input_source(device);
@@ -2146,14 +2172,12 @@ static int command_monitor(IOUSBHostDevice *device, int argc, const char *argv[]
         } else if (strcmp(argv[i], "--mix-levels") == 0) {
             mix_write = true;
         } else if (strcmp(argv[i], "--ext-mic-level") == 0 && i + 1 < argc) {
-            if (!parse_u8_arg(argv[++i], &ext_mic_level) ||
-                !validate_llm_mix_level("--ext-mic-level", ext_mic_level)) {
+            if (!parse_llm_mix_level("--ext-mic-level", argv[++i], &ext_mic_level)) {
                 return 64;
             }
             have_ext_mic_level = true;
         } else if (strcmp(argv[i], "--inst-int-level") == 0 && i + 1 < argc) {
-            if (!parse_u8_arg(argv[++i], &inst_int_level) ||
-                !validate_llm_mix_level("--inst-int-level", inst_int_level)) {
+            if (!parse_llm_mix_level("--inst-int-level", argv[++i], &inst_int_level)) {
                 return 64;
             }
             have_inst_int_level = true;
@@ -2252,12 +2276,18 @@ static int command_monitor(IOUSBHostDevice *device, int argc, const char *argv[]
     }
 
     if (set_mix_volume) {
-        if (dry_run && !device) {
+        const InputSource *source = NULL;
+        if (device) {
+            current_source(device, &source, NULL);
+        }
+        if (dry_run && !source) {
             if (json) {
+                NSString *message = [NSString stringWithFormat:@"Dry run (input unavailable), raw attenuation %u",
+                                                               mix_raw_level];
                 NSMutableDictionary *result = json_command_result(@"monitor",
                                                                   false,
                                                                   true,
-                                                                  @"Monitor volume dry run");
+                                                                  message);
                 [result setObject:@{
                     @"mode": @"directInputMix",
                     @"volumeDb": @(requested_volume_db),
@@ -2270,7 +2300,7 @@ static int command_monitor(IOUSBHostDevice *device, int argc, const char *argv[]
             }
             printf("monitor: dry run; would set current input direct-monitor raw attenuation %u (0=loud, 63=quiet)\n",
                    mix_raw_level);
-            puts("monitor: open the device or use --mix-dry-run to see exact ext/inst request fields.");
+            puts("monitor: input source unavailable. Connect the ONE or use --mix-dry-run for exact fields.");
             return 0;
         }
 
@@ -2279,8 +2309,7 @@ static int command_monitor(IOUSBHostDevice *device, int argc, const char *argv[]
             return 1;
         }
 
-        const InputSource *source = NULL;
-        if (!current_source(device, &source, NULL)) {
+        if (!source) {
             fputs("Cannot set monitor volume: current input source is unavailable.\n", stderr);
             return 1;
         }
@@ -2288,10 +2317,12 @@ static int command_monitor(IOUSBHostDevice *device, int argc, const char *argv[]
         monitor_mix_levels_for_source(source, mix_raw_level, &ext_mic_level, &inst_int_level);
         if (dry_run) {
             if (json) {
+                NSString *message = [NSString stringWithFormat:@"Dry run (%s), ext mic %u, inst/int %u",
+                                                               source->name, ext_mic_level, inst_int_level];
                 NSMutableDictionary *result = json_command_result(@"monitor",
                                                                   false,
                                                                   true,
-                                                                  @"Monitor volume dry run");
+                                                                  message);
                 [result setObject:@{
                     @"mode": @"directInputMix",
                     @"source": json_input_source(source),
@@ -2418,22 +2449,31 @@ static bool command_has_argument(int argc, const char *argv[], const char *argum
     return false;
 }
 
-int main(int argc, const char *argv[]) {
+static int run_one_control(int argc, const char *argv[], DeviceOpener open_device) {
     @autoreleasepool {
         if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
             print_usage();
             return argc < 2 ? 64 : 0;
         }
 
-        if (strcmp(argv[1], "monitor") == 0 &&
-            (argc == 2 ||
-             command_has_argument(argc, argv, "--dry-run") ||
-             command_has_argument(argc, argv, "--mix-dry-run"))) {
-            return command_monitor(nil, argc, argv);
+        if (strcmp(argv[1], "self-test") == 0 && argc != 2) {
+            fputs("self-test takes no arguments and writes current values to the device.\n", stderr);
+            return 64;
         }
 
-        IOUSBHostDevice *device = nil;
-        if (!open_one_device(&device)) {
+        bool preview = false;
+        if (strcmp(argv[1], "monitor") == 0) {
+            bool dry_run = command_has_argument(argc, argv, "--dry-run");
+            preview = dry_run && (command_has_argument(argc, argv, "--volume-db") ||
+                                  command_has_argument(argc, argv, "--attenuation-db"));
+            if (argc == 2 || command_has_argument(argc, argv, "--mix-dry-run") || (dry_run && !preview)) {
+                return command_monitor(nil, argc, argv);
+            }
+        }
+
+        // A direct-monitor preview can read the selector, but also works offline.
+        IOUSBHostDevice *device = open_device(preview);
+        if (!device && !preview) {
             return 1;
         }
 
@@ -2457,4 +2497,8 @@ int main(int argc, const char *argv[]) {
         [device destroy];
         return result;
     }
+}
+
+int main(int argc, const char *argv[]) {
+    return run_one_control(argc, argv, open_one_device);
 }

@@ -6,8 +6,9 @@ SWIFTFLAGS := -O -parse-as-library -module-cache-path $(BUILD_DIR)/swift-module-
 FRAMEWORKS := -framework Foundation -framework IOKit -framework IOUSBHost
 COREAUDIO_FRAMEWORKS := -framework CoreAudio -framework CoreFoundation
 ONE_CONTROL_FRAMEWORKS := -framework Foundation -framework IOKit -framework IOUSBHost -framework CoreAudio -framework CoreFoundation
+APP_FRAMEWORKS := -framework SwiftUI -framework AppKit -framework CoreAudio
 
-.PHONY: all clean probe coreaudio-probe one-control app sign-app package
+.PHONY: all clean probe coreaudio-probe one-control app sign-app package test
 
 all: probe coreaudio-probe one-control
 
@@ -25,6 +26,10 @@ sign-app: app
 package: sign-app
 	ditto -c -k --keepParent $(APP_DIR) $(APP_ZIP)
 
+test: $(BUILD_DIR)/one-control-tests $(BUILD_DIR)/device-model-tests
+	$(BUILD_DIR)/one-control-tests
+	$(BUILD_DIR)/device-model-tests
+
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
@@ -37,11 +42,17 @@ $(BUILD_DIR)/coreaudio-probe: tools/coreaudio-probe/main.c | $(BUILD_DIR)
 $(BUILD_DIR)/one-control: tools/one-control/main.m | $(BUILD_DIR)
 	clang $(OBJCFLAGS) $(ONE_CONTROL_FRAMEWORKS) $< -o $@
 
+$(BUILD_DIR)/one-control-tests: tests/OneControlTests.m tools/one-control/main.m | $(BUILD_DIR)
+	clang $(OBJCFLAGS) $(ONE_CONTROL_FRAMEWORKS) $< -o $@
+
+$(BUILD_DIR)/device-model-tests: tests/DeviceModelTests.swift apps/OneMaestro/OneMaestroApp.swift | $(BUILD_DIR)
+	swiftc $(SWIFTFLAGS) -D ONE_MAESTRO_TESTS $(APP_FRAMEWORKS) $^ -o $@
+
 $(APP_DIR)/Contents/MacOS/OneMaestro: apps/OneMaestro/OneMaestroApp.swift apps/OneMaestro/Info.plist $(BUILD_DIR)/one-control | $(BUILD_DIR)
 	mkdir -p $(APP_DIR)/Contents/MacOS $(APP_DIR)/Contents/Resources
 	cp apps/OneMaestro/Info.plist $(APP_DIR)/Contents/Info.plist
 	cp $(BUILD_DIR)/one-control $(APP_DIR)/Contents/Resources/one-control
-	swiftc $(SWIFTFLAGS) -framework SwiftUI -framework AppKit -framework CoreAudio $< -o $@
+	swiftc $(SWIFTFLAGS) $(APP_FRAMEWORKS) $< -o $@
 
 clean:
 	rm -rf $(BUILD_DIR)
